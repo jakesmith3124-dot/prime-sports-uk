@@ -23,15 +23,16 @@ export default async function ConfirmedPage({ params }: PageProps<"/book/confirm
   if (!booking) notFound();
 
   // If the webhook hasn't arrived yet, ask Stripe directly so the parent isn't left waiting.
-  if (booking.status === "pending" && stripeConfigured()) {
-    const first = booking.instalments.find((i) => i.seq === 1);
-    const { data: inst } = await db.from("instalments").select("stripe_payment_intent_id").eq("id", first?.id ?? "").maybeSingle();
-    if (inst?.stripe_payment_intent_id) {
-      const pi = await getStripe().paymentIntents.retrieve(inst.stripe_payment_intent_id, { expand: ["latest_charge"] });
-      if (pi.status === "succeeded") {
-        const charge = typeof pi.latest_charge === "object" ? pi.latest_charge : null;
+  if ((booking.status === "pending" || booking.status === "expired") && stripeConfigured()) {
+    const { data: row } = await db.from("bookings").select("stripe_checkout_session_id").eq("id", booking.id).single();
+    if (row?.stripe_checkout_session_id) {
+      const session = await getStripe().checkout.sessions.retrieve(row.stripe_checkout_session_id, { expand: ["payment_intent.latest_charge"] });
+      const pi = typeof session.payment_intent === "object" ? session.payment_intent : null;
+      if (session.payment_status === "paid" && pi?.status === "succeeded") {
+        const charge = pi.latest_charge && typeof pi.latest_charge === "object" ? pi.latest_charge : null;
+        const first = booking.instalments.find((i) => i.seq === 1);
         await recordPayment({
-          bookingId: booking.id, paymentIntentId: pi.id, amountPence: pi.amount_received, instalmentId: first?.id,
+          bookingId: booking.id, paymentIntentId: pi.id, amountPence: pi.amount_received, instalmentId: pi.metadata?.instalment_id || first?.id,
           receiptUrl: charge?.receipt_url, customerId: typeof pi.customer === "string" ? pi.customer : pi.customer?.id,
           paymentMethodId: typeof pi.payment_method === "string" ? pi.payment_method : pi.payment_method?.id,
         });

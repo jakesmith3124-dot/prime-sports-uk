@@ -15,14 +15,15 @@ The production website and booking system for Prime Sports UK, replacing the Wix
 | --- | --- |
 | Framework | Next.js 16 (App Router) + TypeScript + Tailwind CSS 4, hosted on Vercel (London region) |
 | Database, logins, files | Supabase in London (eu-west-2): Postgres with Row Level Security on every table, email magic links, two-step sign-in (TOTP) for staff and owners, storage buckets |
-| Payments | Stripe Payment Element (cards, Apple Pay, Google Pay); Stripe Checkout and Billing for memberships; webhooks as the source of truth |
+| Payments | Stripe Checkout (Stripe's hosted payment page, with cards, Apple Pay and Google Pay) for bookings, instalments and memberships; Stripe Billing for memberships; webhooks as the source of truth |
 | Email | Resend with React Email templates |
 | Validation | Zod, shared by browser and server |
 | Tests | Node test runner (pricing rules), SQL tests (RLS and capacity), Playwright (every booking path and a full camp day) |
 
-Two deliberate choices, explained:
+Three deliberate choices, explained:
 
-- **Instalments use saved cards and scheduled off-session charges** rather than Stripe subscription schedules. Each instalment is a row in our database tied to the booking, charged by the daily job with an idempotency key, retried on failure, and visible to the owner. That keeps the "final payment at least 7 days before camp" rule exact. Memberships, which are genuinely open-ended, use Stripe Billing subscriptions.
+- **Every payment goes through Stripe Checkout.** The parent fills in the booking on our site, then pays on Stripe's hosted page and comes back to the confirmation page. Their places are held for as long as the checkout page stays open (31 minutes); if they press Back or let it expire, the places are released and their answers are refilled in that browser tab. Bookings are only confirmed by Stripe's webhook (or by asking Stripe directly when the confirmation page loads), never by the return link alone.
+- **Instalments use saved cards and scheduled off-session charges.** The first instalment is paid on Checkout, which saves the card; the rest are taken by our daily job rather than Stripe subscription schedules. Each instalment is a row in our database tied to the booking, charged by the daily job with an idempotency key, retried on failure, and visible to the owner. That keeps the "final payment at least 7 days before camp" rule exact. Memberships, which are genuinely open-ended, use Stripe Billing subscriptions.
 - **Cache Components is switched off** (Next 16's new caching model). Most pages here depend on who is signed in, so the classic model (static public pages refreshed every few minutes, dynamic account pages) is simpler and just as fast. Saving anything in admin refreshes the public pages straight away.
 
 ## Run it on your computer
@@ -82,8 +83,9 @@ With `STRIPE_SECRET_KEY` and the publishable key set to **test mode** keys, the 
 ### 2. Stripe
 
 1. Copy the publishable and secret keys (start in test mode).
-2. Add a webhook endpoint `https://www.primesportsuk.org/api/stripe/webhook` with these events: `payment_intent.succeeded`, `payment_intent.payment_failed`, `charge.refunded`, `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `customer.subscription.paused`, `customer.subscription.resumed`, `invoice.paid`, `invoice.payment_failed`. Copy its signing secret.
-3. Settings → Payment methods: turn on Apple Pay and Google Pay, and register the domain for Apple Pay.
+2. Add a webhook endpoint `https://www.primesportsuk.org/api/stripe/webhook` with these events: `payment_intent.succeeded`, `payment_intent.payment_failed`, `charge.refunded`, `checkout.session.completed`, `checkout.session.expired`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `customer.subscription.paused`, `customer.subscription.resumed`, `invoice.paid`, `invoice.payment_failed`. Copy its signing secret.
+3. Settings → Payment methods: turn on Apple Pay and Google Pay. Stripe Checkout is hosted by Stripe, so there is no Apple Pay domain to register.
+3b. Settings → Branding: add the Prime Sports UK logo and black and gold colours so the checkout page matches the site. Settings → Emails: turn on receipts for successful payments.
 4. Settings → Billing → Subscriptions: turn on smart retries and failed-payment emails.
 
 ### 3. Resend, Turnstile, web push

@@ -4,9 +4,9 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getViewer } from "@/lib/auth";
 import { recordPayment } from "@/lib/bookings";
-import { fakePaymentsEnabled } from "@/lib/env";
+import { fakePaymentsEnabled, SITE_URL } from "@/lib/env";
 import { todayLondon } from "@/lib/format";
-import { getStripe, stripeConfigured } from "@/lib/stripe";
+import { createPaymentCheckout, ensureCustomer, getStripe, stripeConfigured } from "@/lib/stripe";
 import { createAdminClient, createClient } from "@/lib/supabase/server";
 import { firstError, splitCollectors } from "@/lib/validation";
 
@@ -84,8 +84,8 @@ export async function deleteChild(childId: string): Promise<Result> {
   redirect("/account#children");
 }
 
-/** Lets a parent pay a failed or upcoming instalment now (and save a new card for the rest). */
-export async function payInstalment(instalmentId: string): Promise<{ ok: true; clientSecret?: string; paid?: boolean } | { ok: false; error: string }> {
+/** Lets a parent pay a failed or upcoming instalment now on Stripe Checkout (and save a new card for the rest). */
+export async function payInstalment(instalmentId: string): Promise<{ ok: true; checkoutUrl?: string; paid?: boolean } | { ok: false; error: string }> {
   const viewer = await getViewer();
   if (!viewer) return { ok: false, error: "Please sign in again." };
   const supabase = await createClient();
@@ -99,16 +99,20 @@ export async function payInstalment(instalmentId: string): Promise<{ ok: true; c
     revalidatePath("/account");
     return { ok: true, paid: true };
   }
-  const pi = await getStripe().paymentIntents.create(
-    {
-      amount: inst.amount_pence, currency: "gbp", customer: b.stripe_customer_id ?? undefined,
-      setup_future_usage: "off_session", automatic_payment_methods: { enabled: true },
-      description: `Instalment ${inst.seq} of ${b.instalment_count} (${b.ref})`,
-      metadata: { kind: "instalment", booking_id: inst.booking_id, ref: b.ref, instalment_id: inst.id },
-    },
-    { idempotencyKey: `instalment-${inst.id}-manual-${inst.attempts}` },
-  );
-  return { ok: true, clientSecret: pi.client_secret! };
+  const customerId = b.stripe_customer_id
+    ?? await ensureCustomer(createAdminClient(), { id: viewer.id, email: viewer.email, name: viewer.fullName ?? "", phone: viewer.phone ?? undefined });
+  const session = await createPaymentCheckout({
+    customerId,
+    amountPence: inst.amount_pence,
+    name: `Instalment ${inst.seq} of ${b.instalment_count}`,
+    description: `Booking ${b.ref}`,
+    saveCard: true,
+    metadata: { kind: "instalment", booking_id: inst.booking_id, ref: b.ref, instalment_id: inst.id },
+    successUrl: `${SITE_URL}/account?paid=${b.ref}`,
+    cancelUrl: `${SITE_URL}/account`,
+    idempotencyKey: `instalment-${inst.id}-checkout-${inst.attempts}-${Math.floor(Date.now() / 60_000)}`,
+  });
+  return { ok: true, checkoutUrl: session.url! };
 }
 
 export async function membershipAction(membershipId: string, action: "pause" | "resume" | "cancel" | "undo_cancel"): Promise<Result> {

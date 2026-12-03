@@ -1,10 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
-import type { Stripe } from "@stripe/stripe-js";
-import { loadStripe } from "@stripe/stripe-js/pure";
-import { Elements, PaymentElement, useElements, useStripe } from "@stripe/react-stripe-js";
+import { useEffect, useState } from "react";
 import { checkDiscountCode, fakePay, startBooking, type StartResult } from "@/app/actions/booking";
 import { refreshHold } from "@/app/actions/hold";
 import { SchoolLogo } from "@/components/CampCard";
@@ -23,16 +20,19 @@ type CampInfo = {
 type Day = { day_id: string; date: string; capacity: number; taken: number; start_time?: string | null; end_time?: string | null };
 export type SavedChild = { id: string; first_name: string; last_name: string; dob: string; school: string | null; medical: string | null; allergies: string | null; send: string | null; photo_consent: boolean; collectors: string[] };
 export type SavedParent = { full_name: string | null; email: string | null; phone: string | null; emergency_name: string | null; emergency_phone: string | null; emergency_relationship: string | null };
-type Payments = { mode: "stripe"; key: string } | { mode: "fake" } | { mode: "off" };
+type Payments = { mode: "stripe" } | { mode: "fake" } | { mode: "off" };
 type Kid = Omit<ChildInput, "photo_consent"> & { photo_consent: "" | "yes" | "no" };
 
 const STEPS = ["Choose camp & days", "Who's coming", "Your details", "Payment", "Confirmed"];
 const blankKid = (): Kid => ({ first_name: "", last_name: "", dob: "", school: "", medical: "", allergies: "", send: "", collectors: "", photo_consent: "" });
-let stripePromise: Promise<Stripe | null> | null = null;
+// The parent's answers are kept in this browser tab while they're on Stripe's checkout page,
+// so pressing "Back" there brings them straight back to the payment step. Cleared once restored.
+const DRAFT_KEY = (slug: string) => `psuk-booking-draft-${slug}`;
+const DRAFT_MINUTES = 40;
 
 export function BookingFlow(props: {
   camp: CampInfo; days: Day[]; initialPicked?: string[]; siblingPct: number; rules: InstalmentRules; today: string; signedIn: boolean;
-  savedChildren: SavedChild[]; savedParent: SavedParent | null; payments: Payments;
+  savedChildren: SavedChild[]; savedParent: SavedParent | null; payments: Payments; cancelled?: boolean;
 }) {
   const { camp, days, siblingPct, rules, today, savedChildren, savedParent, payments } = props;
   const router = useRouter();
@@ -55,6 +55,30 @@ export function BookingFlow(props: {
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<Extract<StartResult, { ok: true }> | null>(null);
   const [decline, setDecline] = useState(false);
+
+  // Back from Stripe's checkout page without paying: restore the answers and return to payment.
+  useEffect(() => {
+    if (!props.cancelled) return;
+    let draft: { at: number; picked: string[]; kids: Kid[]; parent: ParentInput; plan: "full" | number; codeText: string; code: DiscountCode | null } | null = null;
+    try {
+      draft = JSON.parse(sessionStorage.getItem(DRAFT_KEY(camp.slug)) || "null");
+      sessionStorage.removeItem(DRAFT_KEY(camp.slug));
+    } catch { /* storage blocked: they'll fill the form in again */ }
+    /* eslint-disable react-hooks/set-state-in-effect -- one-off restore of saved answers after returning from Stripe */
+    if (draft && Date.now() - draft.at < DRAFT_MINUTES * 60_000) {
+      setPicked(draft.picked.filter((id) => days.some((d) => d.day_id === id)));
+      setKids(draft.kids);
+      setParent(draft.parent);
+      setPlan(draft.plan);
+      setCodeText(draft.codeText);
+      setCode(draft.code);
+      setStep(3);
+    }
+    setError("Payment cancelled. Nothing was charged. Your places were released, so check the days are still free, then try again when you're ready.");
+    /* eslint-enable react-hooks/set-state-in-effect */
+    // Remove ?cancelled from the address so a refresh doesn't show the message again.
+    window.history.replaceState(null, "", window.location.pathname);
+  }, [props.cancelled, camp.slug, days]);
 
   const chosenDates = days.filter((d) => picked.includes(d.day_id)).map((d) => d.date).sort();
   const firstDay = chosenDates[0];
@@ -128,6 +152,21 @@ export function BookingFlow(props: {
 
   function finish(ref: string) {
     router.push(`/book/confirmed/${ref}`);
+  }
+
+  /** Holds the places, then hands over to Stripe's hosted checkout page. */
+  async function payWithStripe() {
+    if (!terms) return fail("Tick the box to agree to the booking terms.");
+    setBusy(true); setError("");
+    try {
+      sessionStorage.setItem(DRAFT_KEY(camp.slug), JSON.stringify({ at: Date.now(), picked, kids, parent, plan: effectivePlan, codeText, code }));
+    } catch { /* private browsing: the booking still works, the form just won't be refilled on "Back" */ }
+    // Always a fresh hold and checkout: an earlier one may have been closed on Stripe's side.
+    const res = await startBooking(payload());
+    if (!res.ok) { setBusy(false); return fail(res.error); }
+    if (res.mode === "free") return finish(res.ref);
+    if (!res.checkoutUrl) { setBusy(false); return fail("We couldn't open the secure checkout. Please try again."); }
+    window.location.assign(res.checkoutUrl);
   }
 
   async function payFake() {
@@ -348,8 +387,14 @@ export function BookingFlow(props: {
               </label>
 
               {payments.mode === "stripe" && q.totalPence > 0 && (
-                <StripePay key={`${effectivePlan}`} publishableKey={payments.key} amount={dueNow} saveCard={effectivePlan !== "full"}
-                  disabled={busy} setBusy={setBusy} terms={terms} fail={fail} ensureBooking={ensureBooking} onPaid={finish} />
+                <div className="pay-box">
+                  <div className="row"><b>Secure checkout</b><div className="cardrow"><span>Card</span><span>Apple Pay</span><span>Google Pay</span></div></div>
+                  <p className="hint">
+                    Next you&apos;ll go to Stripe&apos;s secure checkout page to pay {gbp(dueNow)}
+                    {effectivePlan !== "full" ? " (your first instalment). Stripe saves your card so the rest are taken automatically" : ""}.
+                    Your places are held for 30 minutes while you pay, and your card details never touch our website.
+                  </p>
+                </div>
               )}
               {payments.mode === "fake" && q.totalPence > 0 && (
                 <div className="pay-box">
@@ -363,6 +408,11 @@ export function BookingFlow(props: {
               <p className="err" id="bk-err" role="alert">{error}</p>
               <div className="row">
                 <button type="button" className="btn ghost" onClick={() => go(2)}>Back</button>
+                {payments.mode === "stripe" && q.totalPence > 0 && (
+                  <button type="button" className="btn" disabled={busy} onClick={payWithStripe}>
+                    {busy ? "Opening secure checkout…" : `Continue to secure checkout · ${gbp(dueNow)}`}
+                  </button>
+                )}
                 {(payments.mode === "fake" || q.totalPence === 0) && (
                   <button type="button" className="btn" disabled={busy} onClick={payFake}>
                     {busy ? "Processing…" : q.totalPence === 0 ? "Confirm booking" : `Pay ${gbp(dueNow)} now`}
@@ -427,57 +477,6 @@ function KidCard({ kid, index, removable, onChange, onRemove, firstDay, camp }: 
           <button type="button" aria-pressed={kid.photo_consent === "no"} onClick={() => onChange({ ...kid, photo_consent: "no" })}>No photos please</button>
         </div>
       </div>
-    </div>
-  );
-}
-
-function StripePay(props: {
-  publishableKey: string; amount: number; saveCard: boolean; disabled: boolean; terms: boolean;
-  setBusy: (b: boolean) => void; fail: (m: string) => boolean;
-  ensureBooking: () => Promise<Extract<StartResult, { ok: true }> | null>; onPaid: (ref: string) => void;
-}) {
-  stripePromise ??= loadStripe(props.publishableKey);
-  const options = useMemo(() => ({
-    mode: "payment" as const,
-    amount: props.amount,
-    currency: "gbp",
-    ...(props.saveCard ? { setupFutureUsage: "off_session" as const } : {}),
-    appearance: { theme: "stripe" as const, variables: { colorPrimary: "#b38a1e", borderRadius: "12px", fontFamily: "system-ui, sans-serif" } },
-  }), [props.amount, props.saveCard]);
-  return (
-    <Elements stripe={stripePromise} options={options}>
-      <StripePayInner {...props} />
-    </Elements>
-  );
-}
-
-function StripePayInner({ amount, disabled, terms, setBusy, fail, ensureBooking, onPaid }: Parameters<typeof StripePay>[0]) {
-  const stripe = useStripe();
-  const elements = useElements();
-  async function pay() {
-    if (!stripe || !elements) return;
-    if (!terms) return fail("Tick the box to agree to the booking terms.");
-    setBusy(true);
-    const { error: submitError } = await elements.submit();
-    if (submitError) { setBusy(false); return fail(submitError.message || "Check your card details."); }
-    const booking = await ensureBooking();
-    if (!booking) return setBusy(false);
-    if (booking.mode === "free") return onPaid(booking.ref);
-    const { error } = await stripe.confirmPayment({
-      elements,
-      clientSecret: booking.clientSecret!,
-      confirmParams: { return_url: `${window.location.origin}/book/confirmed/${booking.ref}` },
-      redirect: "if_required",
-    });
-    if (error) { setBusy(false); return fail(error.message || "Your payment didn't go through. Please try again."); }
-    onPaid(booking.ref);
-  }
-  return (
-    <div className="pay-box">
-      <div className="row"><b>Card details</b><div className="cardrow"><span>VISA</span><span>Mastercard</span><span>Apple Pay</span><span>Google Pay</span></div></div>
-      <PaymentElement options={{ layout: "tabs" }} />
-      <p className="hint">Payments are handled securely by Stripe. Your card details never touch our website.</p>
-      <button type="button" className="btn" disabled={disabled || !stripe} onClick={pay}>{disabled ? "Processing…" : `Pay ${gbp(amount)} now`}</button>
     </div>
   );
 }

@@ -3,11 +3,13 @@ import { getViewer } from "@/lib/auth";
 import { confirmFreeBooking, recordPayment } from "@/lib/bookings";
 import { getCampBySlug, getFlags, getInstalmentRules, getSiblingDiscount, isBookable } from "@/lib/data";
 import { findValidCode } from "@/lib/discounts";
-import { fakePaymentsEnabled } from "@/lib/env";
+import { fakePaymentsEnabled, SITE_URL } from "@/lib/env";
 import { ageOn, todayLondon } from "@/lib/format";
 import { instalmentOptions, instalmentSchedule, quote } from "@/lib/pricing";
 import { rateLimit } from "@/lib/security";
-import { ensureCustomer, getStripe, stripeConfigured } from "@/lib/stripe";
+import { randomBytes } from "node:crypto";
+import { releaseHold } from "@/lib/checkout";
+import { createPaymentCheckout, ensureCustomer, stripeConfigured } from "@/lib/stripe";
 import { createAdminClient } from "@/lib/supabase/server";
 import { bookingSchema, firstError, splitCollectors, type BookingInput } from "@/lib/validation";
 
@@ -21,11 +23,11 @@ export async function checkDiscountCode(campSlug: string, code: string) {
 }
 
 export type StartResult =
-  | { ok: true; bookingId: string; ref: string; mode: "stripe" | "fake" | "free"; clientSecret?: string; dueNowPence: number }
+  | { ok: true; bookingId: string; ref: string; mode: "stripe" | "fake" | "free"; checkoutUrl?: string; dueNowPence: number }
   | { ok: false; error: string };
 
 /**
- * Validates everything again on the server, holds the spaces for 15 minutes and prepares payment.
+ * Validates everything again on the server, holds the spaces and sends the parent to Stripe Checkout.
  * Prices are always recalculated here from the database; nothing the browser sends is trusted.
  */
 export async function startBooking(raw: BookingInput): Promise<StartResult> {
@@ -159,22 +161,36 @@ export async function startBooking(raw: BookingInput): Promise<StartResult> {
   }
 
   const customerId = await ensureCustomer(db, { id: parentId, email, name: input.parent.name, phone: input.parent.phone });
-  const pi = await getStripe().paymentIntents.create(
-    {
-      amount: dueNow,
-      currency: "gbp",
-      customer: customerId,
-      automatic_payment_methods: { enabled: true },
-      ...(instalmentCount > 1 ? { setup_future_usage: "off_session" as const } : {}),
-      description: `${camp.school} holiday camp (${ref})${instalmentCount > 1 ? `, instalment 1 of ${instalmentCount}` : ""}`,
-      receipt_email: email,
-      metadata: { kind: "booking", booking_id: bookingId, ref, instalment_id: firstInstalmentId ?? "" },
-    },
-    { idempotencyKey: `booking-${bookingId}-1` },
-  );
-  await db.from("bookings").update({ stripe_customer_id: customerId }).eq("id", bookingId);
-  await db.from("instalments").update({ stripe_payment_intent_id: pi.id }).eq("id", firstInstalmentId!);
-  return { ok: true, bookingId, ref, mode: "stripe", clientSecret: pi.client_secret!, dueNowPence: dueNow };
+  const names = input.children.map((c) => c.first_name).join(", ");
+  const unit = camp.kind === "club" || camp.kind === "darts" ? "session" : "day";
+  const dayWord = `${unit}${chosen.length === 1 ? "" : "s"}`;
+  // A random token in the "Back" link lets only this parent cancel this checkout.
+  const cancelToken = randomBytes(16).toString("hex");
+  let session;
+  try {
+    session = await createPaymentCheckout({
+      customerId,
+      amountPence: dueNow,
+      name: `${camp.school}${instalmentCount > 1 ? `: instalment 1 of ${instalmentCount}` : ""}`,
+      description: `${names} · ${chosen.length} ${dayWord} · booking ${ref}`,
+      saveCard: instalmentCount > 1,
+      metadata: { kind: "booking", booking_id: bookingId, ref, instalment_id: firstInstalmentId ?? "", cancel_token: cancelToken },
+      successUrl: `${SITE_URL}/book/confirmed/${ref}`,
+      cancelUrl: `${SITE_URL}/book/${camp.slug}?cancelled=${ref}&t=${cancelToken}`,
+      idempotencyKey: `checkout-${bookingId}`,
+    });
+  } catch (e) {
+    console.error("checkout", e);
+    await releaseHold(bookingId);
+    return { ok: false, error: "We couldn't open the secure checkout just now. Please try again." };
+  }
+  // Keep the places held for as long as the checkout page is open (plus a little slack).
+  await db.from("bookings").update({
+    stripe_customer_id: customerId,
+    stripe_checkout_session_id: session.id,
+    hold_expires_at: new Date((session.expires_at + 120) * 1000).toISOString(),
+  }).eq("id", bookingId);
+  return { ok: true, bookingId, ref, mode: "stripe", checkoutUrl: session.url!, dueNowPence: dueNow };
 }
 
 /** Local development only: pretends the card payment succeeded (or was declined). */
