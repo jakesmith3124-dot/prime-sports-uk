@@ -3,8 +3,10 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getViewer } from "@/lib/auth";
 import { getCampBySlug, getFlags, getInstalmentRules, getSiblingDiscount, isBookable } from "@/lib/data";
-import { fakePaymentsEnabled, STRIPE_PUBLISHABLE_KEY } from "@/lib/env";
+import { cancelCheckout } from "@/lib/checkout";
+import { fakePaymentsEnabled } from "@/lib/env";
 import { todayLondon } from "@/lib/format";
+import { stripeConfigured } from "@/lib/stripe";
 import { createClient } from "@/lib/supabase/server";
 import { BookingFlow, type SavedChild, type SavedParent } from "./BookingFlow";
 
@@ -14,6 +16,11 @@ export const metadata: Metadata = { title: "Book a holiday camp", robots: { inde
 export default async function BookPage({ params, searchParams }: PageProps<"/book/[campSlug]">) {
   const { campSlug } = await params;
   const sp = await searchParams;
+  // Back from Stripe's checkout page without paying: close that checkout and free the places
+  // before we read availability, so the parent sees their days as free again.
+  const cancelled = typeof sp.cancelled === "string" && typeof sp.t === "string"
+    ? (await cancelCheckout(sp.cancelled, sp.t).catch(() => false), true)
+    : false;
   const [camp, flags, sibling, rules, viewer] = await Promise.all([
     getCampBySlug(campSlug), getFlags(), getSiblingDiscount(), getInstalmentRules(), getViewer(),
   ]);
@@ -61,7 +68,8 @@ export default async function BookPage({ params, searchParams }: PageProps<"/boo
       signedIn={!!viewer}
       savedChildren={savedChildren}
       savedParent={savedParent}
-      payments={STRIPE_PUBLISHABLE_KEY ? { mode: "stripe", key: STRIPE_PUBLISHABLE_KEY } : fakePaymentsEnabled() ? { mode: "fake" } : { mode: "off" }}
+      payments={stripeConfigured() ? { mode: "stripe" } : fakePaymentsEnabled() ? { mode: "fake" } : { mode: "off" }}
+      cancelled={cancelled}
     />
   );
 }

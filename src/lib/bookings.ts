@@ -132,6 +132,10 @@ export async function recordPayment(p: PaymentRecord): Promise<void> {
     .neq("status", "confirmed")
     .select("id");
 
+  if (confirmed?.length && booking.status === "expired") {
+    // Paid just after the checkout lapsed or was cancelled: put the rest of the plan back on.
+    await db.from("instalments").update({ status: "scheduled" }).eq("booking_id", booking.id).eq("status", "cancelled");
+  }
   if (confirmed?.length) {
     await afterConfirmed(db, booking);
   } else if (inst && inst.seq > 1) {

@@ -2,7 +2,7 @@
 
 ## Accounts and keys
 - [ ] Supabase project in London, schema pushed, `seed.sql` run, MFA (TOTP) on, SMTP via Resend, backups on
-- [ ] Stripe live keys, webhook endpoint and secret, Apple Pay domain registered
+- [ ] Stripe live keys, webhook endpoint (including `checkout.session.expired`) and secret, checkout branding (logo and colours) set
 - [ ] Resend domain verified (SPF, DKIM), `EMAIL_FROM` set
 - [ ] Turnstile keys, VAPID keys, `CRON_SECRET`, `RATE_LIMIT_SALT`
 - [ ] Vercel project with all environment variables; `PAYMENTS_FAKE` empty

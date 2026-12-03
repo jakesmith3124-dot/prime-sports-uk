@@ -1,6 +1,7 @@
 import type Stripe from "stripe";
 import { NextResponse } from "next/server";
 import { recordInstalmentFailure, recordPayment } from "@/lib/bookings";
+import { releaseHold } from "@/lib/checkout";
 import { membershipInvoiceFailed, membershipInvoicePaid, syncSubscription } from "@/lib/memberships";
 import { getStripe } from "@/lib/stripe";
 import { createAdminClient } from "@/lib/supabase/server";
@@ -62,7 +63,17 @@ async function handle(event: Stripe.Event) {
       }
       break;
     }
+    case "checkout.session.expired": {
+      // A parent left Stripe's checkout page without paying: free their places now.
+      const session = event.data.object;
+      if (session.mode === "payment" && session.metadata?.kind === "booking" && session.metadata.booking_id) {
+        await releaseHold(session.metadata.booking_id);
+      }
+      break;
+    }
     case "checkout.session.completed": {
+      // One-off payments (bookings and instalments) are recorded from payment_intent.succeeded,
+      // which carries the same metadata. Memberships are synced here.
       const session = event.data.object;
       if (session.mode === "subscription" && session.subscription) {
         const subId = typeof session.subscription === "string" ? session.subscription : session.subscription.id;

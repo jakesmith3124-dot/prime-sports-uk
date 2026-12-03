@@ -2,10 +2,7 @@
 import { useFormAction } from "@/lib/use-form-action";
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
-import { loadStripe } from "@stripe/stripe-js/pure";
-import { Elements, PaymentElement, useElements, useStripe } from "@stripe/react-stripe-js";
 import { deleteMyData, membershipAction, payInstalment, saveDetails } from "@/app/actions/account";
-import { STRIPE_PUBLISHABLE_KEY } from "@/lib/env";
 
 type Result = { ok: boolean; error?: string; message?: string };
 const PREFS: [string, string][] = [
@@ -69,47 +66,19 @@ export function MembershipButtons({ id, paused, cancelling }: { id: string; paus
 
 export function PayInstalmentButton({ id, amount }: { id: string; amount: string }) {
   const router = useRouter();
-  const [secret, setSecret] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [pending, start] = useTransition();
-  if (secret && STRIPE_PUBLISHABLE_KEY) {
-    return (
-      <Elements stripe={loadStripe(STRIPE_PUBLISHABLE_KEY)} options={{ clientSecret: secret }}>
-        <PayForm amount={amount} onDone={() => router.refresh()} />
-      </Elements>
-    );
-  }
   return (
     <>
       <button className="btn small" disabled={pending} onClick={() => start(async () => {
         const r = await payInstalment(id);
         if (!r.ok) return setError(r.error);
         if (r.paid) return router.refresh();
-        if (r.clientSecret) setSecret(r.clientSecret);
-      })}>{pending ? "Preparing…" : `Pay ${amount} now`}</button>
+        // Pay on Stripe's secure checkout page, which brings the parent back to their account.
+        if (r.checkoutUrl) window.location.assign(r.checkoutUrl);
+      })}>{pending ? "Opening secure checkout…" : `Pay ${amount} now`}</button>
       {error && <p className="err">{error}</p>}
     </>
-  );
-}
-
-function PayForm({ amount, onDone }: { amount: string; onDone: () => void }) {
-  const stripe = useStripe();
-  const elements = useElements();
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  return (
-    <div className="pay-box">
-      <PaymentElement />
-      {error && <p className="err">{error}</p>}
-      <button className="btn small" disabled={busy || !stripe} onClick={async () => {
-        if (!stripe || !elements) return;
-        setBusy(true);
-        const { error } = await stripe.confirmPayment({ elements, redirect: "if_required", confirmParams: { return_url: `${window.location.origin}/account` } });
-        setBusy(false);
-        if (error) setError(error.message || "Payment failed.");
-        else onDone();
-      }}>{busy ? "Paying…" : `Pay ${amount}`}</button>
-    </div>
   );
 }
 

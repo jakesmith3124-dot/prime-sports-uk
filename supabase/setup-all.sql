@@ -1180,3 +1180,9 @@ notify pgrst, 'reload schema';
 -- Optional badge the owner sets on a camp card, e.g. "Premium" or "New venue".
 alter table public.camps add column if not exists badge text check (badge is null or length(badge) <= 24);
 notify pgrst, 'reload schema';
+
+-- ===== supabase/migrations/20261203000100_stripe_checkout.sql =====
+-- Camp bookings now pay through Stripe Checkout (Stripe's hosted payment page).
+-- The session id lets us close an abandoned checkout and check a payment if the webhook is slow.
+alter table public.bookings add column if not exists stripe_checkout_session_id text;
+create index if not exists bookings_checkout_session_idx on public.bookings (stripe_checkout_session_id);

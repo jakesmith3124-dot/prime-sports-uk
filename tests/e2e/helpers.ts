@@ -33,9 +33,31 @@ export async function fillParent(page: Page, email: string) {
 
 export async function payAndExpectConfirmed(page: Page) {
   await page.getByRole("checkbox", { name: /I agree to the/ }).check();
-  await page.getByRole("button", { name: /^(Pay .* now|Confirm booking)$/ }).click();
-  await expect(page.getByRole("heading", { name: "You're booked in!" })).toBeVisible({ timeout: 30_000 });
+  const checkout = page.getByRole("button", { name: /^Continue to secure checkout/ });
+  if (await checkout.isVisible()) {
+    // Real Stripe test mode: pay on Stripe's hosted checkout page, which sends us back here.
+    await checkout.click();
+    await payOnStripeCheckout(page);
+  } else {
+    await page.getByRole("button", { name: /^(Pay .* now|Confirm booking)$/ }).click();
+  }
+  await expect(page.getByRole("heading", { name: "You're booked in!" })).toBeVisible({ timeout: 60_000 });
   return (await page.locator(".ref").textContent())!.trim();
+}
+
+/** Fills Stripe's hosted checkout page with a test card (Stripe test mode only). */
+export async function payOnStripeCheckout(page: Page, card = "4242424242424242") {
+  await page.waitForURL(/checkout\.stripe\.com/, { timeout: 30_000 });
+  const cardTab = page.getByTestId("card-accordion-item-button");
+  if (await cardTab.isVisible().catch(() => false)) await cardTab.click();
+  await page.locator("#cardNumber").fill(card);
+  await page.locator("#cardExpiry").fill("12 / 34");
+  await page.locator("#cardCvc").fill("123");
+  await page.locator("#billingName").fill("Test Parent");
+  const postcode = page.locator("#billingPostalCode");
+  if (await postcode.isVisible().catch(() => false)) await postcode.fill("HX1 2SB");
+  await page.getByTestId("hosted-payment-submit-button").click();
+  await page.waitForURL(/\/book\/confirmed\//, { timeout: 60_000 });
 }
 
 const MAILPIT = process.env.MAILPIT_URL || "http://127.0.0.1:54324";
